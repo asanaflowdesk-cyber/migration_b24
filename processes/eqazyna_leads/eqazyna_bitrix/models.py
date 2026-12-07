@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+TECHNICAL_USER_ID = 4
+
 MANAGER_NAMES = {
     22: "Гаухар Джунисалиева",
     23: "Айнура Жумакан",

@@ -1,8 +1,10 @@
+from html import escape
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 
-from eqazyna_bitrix.missing_bin import resolve_company_bin, resolve_missing_bins
+from eqazyna_bitrix.missing_bin import resolve_company_bin, resolve_missing_bins, resolve_registry_company_bin
 from eqazyna_bitrix.models import Application
 
 
@@ -110,3 +112,107 @@ def test_multiword_search_omits_generic_legal_form():
         return SimpleNamespace(status_code=200, json=lambda: [record(name='ТОО «Пример Ресурс»')])
     client.session.get = get
     assert resolve_company_bin(client, 'Товарищество с ограниченной ответственностью "Пример Ресурс"')[0] == '260140012851'
+
+
+def applicant_registry(results):
+    calls = []
+
+    def get(url, *, params, timeout):
+        assert url.endswith('/guest/reestr/applicant/list')
+        query = params['flNameRu']
+        page = int(params.get('p', '1'))
+        calls.append((query, page))
+        pages = results.get(query, [[]])
+        rows = ''.join(
+            f'<tr><td></td><td>{bin_number}</td><td>{escape(name)}</td></tr>'
+            for bin_number, name in pages[page - 1]
+        ) or '<tr><td colspan="3">Нет записей</td></tr>'
+        links = ''.join(
+            f'<a href="?{escape(urlencode({"flNameRu": query, "p": number}))}">{number}</a>'
+            for number in range(1, len(pages) + 1)
+        )
+        text = (
+            f'<input name="flNameRu" value="{escape(query)}">'
+            '<table><tr><th>Действия</th><th> БИН/ИИН </th><th>Наименование</th></tr>'
+            f'{rows}</table>{links}'
+        )
+        return SimpleNamespace(text=text, raise_for_status=lambda: None)
+
+    return SimpleNamespace(timeout=1, session=SimpleNamespace(get=get)), calls
+
+
+def test_public_registry_resolves_exact_legal_name_without_calling_egov():
+    registry, calls = applicant_registry({'пример': [[
+        ('260140012851', 'Товарищество с ограниченной ответственностью «Пример»'),
+        ('260140012852', 'ТОО «Пример плюс»'),
+    ]]})
+    client = egov([])
+    rows = [app(), app('2-NEA')]
+
+    assert resolve_missing_bins(rows, client, registry=registry) == {}
+    assert [row.bin for row in rows] == ['260140012851'] * 2
+    assert calls == [('пример', 1)]
+    assert client.session.calls == 0
+
+
+def test_registry_checks_additional_pages_before_accepting_a_bin():
+    registry, calls = applicant_registry({'пример': [
+        [('260140012851', 'ТОО «Пример»')],
+        [('260140012852', 'ТОО «Пример»')],
+    ]})
+
+    assert resolve_registry_company_bin(registry, 'ТОО «Пример»') == (
+        '', 'eqazyna_registry_ambiguous_exact_name',
+    )
+    assert calls == [('пример', 1), ('пример', 2)]
+
+
+def test_registry_never_guesses_between_exact_matches():
+    registry, _ = applicant_registry({'пример': [[
+        ('260140012851', 'ТОО «Пример»'),
+        ('260140012852', 'ТОО «Пример»'),
+    ]]})
+    client = egov([record()])
+    row = app()
+
+    assert resolve_missing_bins([row], client, registry=registry) == {
+        row.doc_number: 'eqazyna_registry_ambiguous_exact_name',
+    }
+    assert row.bin == ''
+    assert client.session.calls == 0
+
+
+def test_registry_empty_result_falls_back_to_egov():
+    registry, _ = applicant_registry({})
+    client = egov([record()])
+    row = app()
+
+    assert resolve_missing_bins([row], client, registry=registry) == {}
+    assert row.bin == '260140012851'
+    assert client.session.calls == 1
+
+
+def test_egov_rate_limit_does_not_stop_registry_or_crm_lookups():
+    registry, calls = applicant_registry({'из реестра': [[
+        ('260140012852', 'ТОО «Из реестра»'),
+    ]]})
+    client = egov([])
+    egov_calls = []
+
+    def limited(*args, **kwargs):
+        egov_calls.append(True)
+        return SimpleNamespace(status_code=429)
+
+    client.session.get = limited
+    rows = [app('1-NEA'), app('2-NEA', 'ТОО «Из реестра»'),
+            app('3-NEA', 'ТОО «Из CRM»'), app('4-NEA', 'ТОО «Не найдено»')]
+    crm_index = {'товарищество с ограниченной ответственностью|из crm': {'260140012853'}}
+
+    unresolved = resolve_missing_bins(rows, client, crm_index, registry=registry)
+
+    assert list(unresolved) == ['1-NEA', '4-NEA']
+    assert 'egov_http_429' in unresolved['1-NEA']
+    assert 'egov_unavailable_in_run' in unresolved['4-NEA']
+    assert [row.bin for row in rows] == ['', '260140012852', '260140012853', '']
+    assert calls == [('пример', 1), ('из реестра', 1), ('не найдено', 1)]
+    assert len(egov_calls) == 1

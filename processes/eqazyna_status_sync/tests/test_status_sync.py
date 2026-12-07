@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import requests
 
 import sync_eqazyna_statuses as status_sync
@@ -323,16 +324,17 @@ def test_portal_failure_is_warning_not_fatal_sync_error():
     assert client.updated == []
 
 
-def test_status_sync_uses_real_scraper_to_apply_exact_registry_result(monkeypatch):
+@pytest.mark.parametrize("bin_cell", ["<td>123456789012</td>", ""])
+def test_status_sync_uses_real_scraper_to_apply_exact_registry_result(monkeypatch, bin_cell):
     session = requests.Session()
-    html = """
+    html = f"""
     <h1>Реестр заявок</h1>
     <table>
-      <tr><td>01.11.2026</td><td>147408-NEA</td><td>123456789012</td><td>Test</td>
+      <tr><td>01.11.2026</td><td>147408-NEA</td>{bin_cell}<td>Test</td>
           <td>Заявка на разведку ТПИ</td><td>Аннулировано</td></tr>
-      <tr><td>02.11.2026</td><td>47408-NEA</td><td>123456789012</td><td>Test</td>
+      <tr><td>02.11.2026</td><td>47408-NEA</td>{bin_cell}<td>Test</td>
           <td>Заявка на разведку ТПИ</td><td>Отозвано</td></tr>
-      <tr><td>03.11.2026</td><td>47408-NEA</td><td>123456789012</td><td>Test</td>
+      <tr><td>03.11.2026</td><td>47408-NEA</td>{bin_cell}<td>Test</td>
           <td>Заявка на добычу ТПИ</td><td>Выдана лицензия</td></tr>
     </table>
     """

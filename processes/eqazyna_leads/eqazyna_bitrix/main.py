@@ -361,7 +361,7 @@ def main() -> int:
         except Exception as exc:
             # No writes or guessed matches on a failed CRM lookup; eGov remains available.
             print(f"    WARNING: CRM BIN index unavailable: {type(exc).__name__}")
-    unresolved_bins = resolve_missing_bins(pending, egov, crm_index)
+    unresolved_bins = resolve_missing_bins(pending, egov, crm_index, registry=scraper)
     enrichment_map = _build_enrichment_map(pending, egov)
 
     print("[3/4] Processing Bitrix24 leads")
