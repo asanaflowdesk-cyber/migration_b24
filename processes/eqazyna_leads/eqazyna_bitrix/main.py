@@ -8,8 +8,12 @@ from pathlib import Path
 from typing import Iterable
 
 from .bitrix_client import BitrixClient
-from .distribution import DEFAULT_DISTRIBUTION_SPREADSHEET_ID
+from .distribution import (
+    DEFAULT_DISTRIBUTION_SPREADSHEET_ID,
+    GoogleSheetDistributionSource,
+)
 from .egov_client import EgovClient
+from .missing_bin import resolve_missing_bins
 from .exporter import write_xlsx
 from .lead_pipeline import LeadPipeline, LeadPipelineConfig
 from .models import ACTION_LABELS, ENTITY_ACTION_LABELS, MANAGER_NAMES, Application, CompanyEnrichment, ProcessResult
@@ -74,8 +78,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--assigned-by-id",
-        default="4",
-        help="Deprecated, ignored: unbound bundles always go to technical user ID 4",
+        default=os.getenv("BITRIX_ASSIGNED_BY_ID") or None,
+        help="Legacy compatibility; new leads are assigned to contact owner or technical ID 4",
     )
     parser.add_argument(
         "--manager-ids",
@@ -83,7 +87,7 @@ def parse_args() -> argparse.Namespace:
             "BITRIX_MANAGER_IDS",
             "",
         ),
-        help="Deprecated, ignored: managers are selected by Bitrix24 robots",
+        help="Legacy compatibility; not used for production assignment",
     )
     parser.add_argument(
         "--distribution-sheet-id",
@@ -91,7 +95,7 @@ def parse_args() -> argparse.Namespace:
             "DISTRIBUTION_SHEET_ID",
             DEFAULT_DISTRIBUTION_SPREADSHEET_ID,
         ),
-        help="Deprecated, ignored: new-lead assignment no longer reads Google Sheets",
+        help="Google Sheets workbook containing user_list and Company_fix",
     )
     parser.add_argument(
         "--distribution-users-sheet",
@@ -104,14 +108,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--distribution-timeout",
         type=int,
-        default=30,
-        help="Deprecated, ignored",
+        default=int(os.getenv("DISTRIBUTION_SHEET_TIMEOUT", "30")),
     )
     parser.add_argument(
         "--astana-department-id",
         type=int,
-        default=46,
-        help="Deprecated, ignored",
+        default=int(os.getenv("ASTANA_DEPARTMENT_ID", "46")),
     )
     parser.add_argument(
         "--failure-reason-field",
@@ -122,7 +124,7 @@ def parse_args() -> argparse.Namespace:
         "--overwrite-assigned-by-on-update",
         action="store_true",
         default=env_bool("BITRIX_OVERWRITE_ASSIGNED_BY_ON_UPDATE", False),
-        help="Deprecated, ignored: duplicate applications are always skipped",
+        help="Also overwrite responsible user on existing leads (off by default)",
     )
     parser.add_argument(
         "--lead-generation-field",
@@ -188,6 +190,8 @@ def _build_enrichment_map(
     application_count = 0
     for app in applications:
         application_count += 1
+        if not app.bin:
+            continue
         key = _enrichment_key(app.bin, app.applicant_name)
         unique.setdefault(key, (app.bin, app.applicant_name))
 
@@ -200,6 +204,20 @@ def _build_enrichment_map(
         print(f"    eGov {idx}/{len(unique)} {bin_number} {name[:70]}")
         result[key] = egov.get_company(bin_number, name)
     return result
+
+
+def _parse_manager_ids(raw: str | None) -> tuple[int, ...]:
+    values: list[int] = []
+    for token in str(raw or "").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if not token.isdigit() or int(token) <= 0:
+            raise SystemExit(f"--manager-ids contains an invalid user ID: {token!r}")
+        manager_id = int(token)
+        if manager_id not in values:
+            values.append(manager_id)
+    return tuple(values)
 
 
 def _parse_min_created_date(raw: str | None):
@@ -261,6 +279,7 @@ def main() -> int:
         timeout=settings.egov_request_timeout,
         polite_delay_seconds=settings.egov_polite_delay_seconds,
     )
+    unresolved_bins = resolve_missing_bins(applications, egov)
     enrichment_map = _build_enrichment_map(applications, egov)
 
     lead_pipeline: LeadPipeline | None = None
@@ -278,6 +297,7 @@ def main() -> int:
             client,
             LeadPipelineConfig(
                 lead_status_id="NEW",
+                assigned_by_id=args.assigned_by_id,
                 overwrite_assigned_by_on_update=args.overwrite_assigned_by_on_update,
                 lead_generation_field=args.lead_generation_field,
                 lead_generation_value=args.lead_generation_value,
@@ -288,11 +308,15 @@ def main() -> int:
                 source_description=args.source_description,
                 dry_run=args.dry_run,
                 validate_custom_field=not args.skip_field_validation,
+                manager_ids=(),  # Legacy manager pools must not affect workflow 30.
                 failure_reason_field=getattr(
                     args,
                     "failure_reason_field",
                     "UF_CRM_1785508658316",
                 ),
+                bitrix_robot_assignment=True,
+                distribution=None,
+                astana_department_id=args.astana_department_id,
             ),
         )
         print(
@@ -306,10 +330,7 @@ def main() -> int:
         resolved_preset = getattr(lead_pipeline, "requisite_preset_id", None)
         if resolved_preset is not None:
             print(f"    Resolved company requisite preset: {resolved_preset}")
-        print(
-            "    Assignment: current founder/director contact owner; "
-            "without a binding -> technical user ID 4 -> Bitrix24 robots"
-        )
+        print("    Assignment: current founder/director contact owner; without a binding -> technical user ID 4 -> Bitrix24 robots")
         print(
             "    Failure reason field: "
             f"{getattr(args, 'failure_reason_field', 'UF_CRM_1785508658316')}"
@@ -325,7 +346,10 @@ def main() -> int:
         if enrichment is None:
             enrichment = CompanyEnrichment(bin=app.bin, error="enrichment_missing")
 
-        if lead_pipeline:
+        if not app.bin:
+            reason = unresolved_bins.get(app.doc_number, "missing_bin")
+            result = ProcessResult(app, enrichment, action="error", error=f"BIN unresolved: {reason}; CRM write skipped")
+        elif lead_pipeline:
             result = lead_pipeline.process(app, enrichment)
         else:
             result = ProcessResult(app, enrichment, action="excel_only")

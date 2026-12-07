@@ -167,14 +167,7 @@ class EqazynaScraper:
         self.session = requests.Session()
         self._configure_session(self.session)
 
-    def build_url(
-        self,
-        page: int,
-        doc_type: str | None,
-        statuses: Iterable[str],
-        *,
-        doc_number: str | None = None,
-    ) -> str:
+    def build_url(self, page: int, doc_type: str | None, statuses: Iterable[str]) -> str:
         params: list[tuple[str, str]] = [
             ("oq", ""),
             ("flMineralUserXin", ""),
@@ -186,7 +179,7 @@ class EqazynaScraper:
             if filter_status:
                 params.append(("flStatus", filter_status))
 
-        params.append(("flDocNum", (doc_number or "").strip()))
+        params.append(("flDocNum", ""))
 
         doc_type = doc_type.strip() if doc_type else None
         if doc_type:
@@ -199,15 +192,8 @@ class EqazynaScraper:
 
         return f"{BASE_URL}?{urlencode(params, doseq=True)}"
 
-    def fetch_page(
-        self,
-        page: int,
-        doc_type: str | None,
-        statuses: Iterable[str],
-        *,
-        doc_number: str | None = None,
-    ) -> tuple[str, str]:
-        url = self.build_url(page, doc_type, statuses, doc_number=doc_number)
+    def fetch_page(self, page: int, doc_type: str | None, statuses: Iterable[str]) -> tuple[str, str]:
+        url = self.build_url(page, doc_type, statuses)
         last_error: Exception | None = None
         connect_timeout = min(15, self.timeout)
         request_timeout = (connect_timeout, self.timeout)
@@ -245,38 +231,6 @@ class EqazynaScraper:
                     time.sleep(sleep_for)
 
         raise last_error or RuntimeError(f"e-Qazyna page {page} failed")
-
-    def fetch_application_by_number(
-        self,
-        doc_number: str,
-        doc_type: str | None = "Заявка на разведку ТПИ",
-    ) -> Application | None:
-        """Read a document from the public registry across all application statuses."""
-        number = clean_text(doc_number)
-        if not number:
-            raise ValueError("doc_number is required")
-
-        document_type = clean_text(doc_type) if doc_type else None
-        html, url = self.fetch_page(1, document_type, (), doc_number=number)
-        time.sleep(self.polite_delay_seconds)
-        rows = parse_applications(html, url, doc_types=[document_type] if document_type else None)
-        wanted = number.casefold()
-        matches = [
-            row for row in rows
-            if clean_text(row.doc_number).casefold() == wanted
-            and (not document_type or clean_text(row.doc_type) == document_type)
-        ]
-
-        def created_sort_key(row: Application) -> tuple[datetime, str]:
-            raw = clean_text(row.created_at_raw)
-            for fmt, length in (("%d.%m.%Y %H:%M:%S", 19), ("%d.%m.%Y", 10)):
-                try:
-                    return datetime.strptime(raw[:length], fmt), raw
-                except ValueError:
-                    continue
-            return datetime.min, raw
-
-        return max(matches, key=created_sort_key, default=None)
 
     @staticmethod
     def parse_page_list(value: str | None) -> list[int] | None:
@@ -381,9 +335,13 @@ class EqazynaScraper:
             # but the source page itself must remain filtered.
 
             if not rows:
-                text_preview = clean_text(make_soup(html).get_text(" "))[:500]
+                soup = make_soup(html)
+                text_preview = clean_text(soup.get_text(" "))[:500]
+                headers = [clean_text(th.get_text(" ")) for th in soup.find_all("th")][:20]
+                table_rows = len(soup.find_all("tr"))
+                diagnostic = f"html_chars={len(html)} table_rows={table_rows} headers={headers!r}"
                 print(
-                    f"    page {page}: no rows; html_chars={len(html)} "
+                    f"    page {page}: no rows; {diagnostic} "
                     f"text_preview={text_preview!r}"
                 )
                 self.page_logs.append(
@@ -392,7 +350,7 @@ class EqazynaScraper:
                         url=url,
                         status="empty",
                         total_after_page=len(results),
-                        error=f"no_rows html_chars={len(html)} preview={text_preview}",
+                        error=f"no_rows {diagnostic} preview={text_preview}",
                     )
                 )
                 if stop_on_empty_page and sequential_mode:
@@ -455,7 +413,7 @@ class EqazynaScraper:
                     f"filtered={filtered_on_page}"
                 )
             print(
-                f"    page {page}: rows={len(rows)} accepted={accepted_on_page} "
+                f"    page {page}: rows={len(rows)} missing_bin={sum(not app.bin for app in rows)} accepted={accepted_on_page} "
                 f"total={len(results)}{extra} url={url}"
             )
             if stop_by_date and sequential_mode:
@@ -549,29 +507,26 @@ def parse_applications(html: str, source_url: str, doc_types: list[str | None] |
 
 
 def _parse_html_tables(soup: BeautifulSoup, source_url: str) -> list[Application]:
+    """Accept both registry schemas; missing BIN is not a reason to lose a row."""
     rows: list[Application] = []
     for tr in soup.find_all("tr"):
-        cells = [clean_text(td.get_text(" ")) for td in tr.find_all(["td", "th"])]
-        if len(cells) < 6:
+        cells = [clean_text(td.get_text(" ")) for td in tr.find_all("td", recursive=False)]
+        if len(cells) < 5 or not parse_created_date(cells[0]):
             continue
-        if cells[:6] == ["Дата создания", "Номер документа", "ИИН/БИН заявителя", "Наименование заявителя", "Тип документа", "Статус заявки"]:
+        date_raw, doc = cells[:2]
+        if not re.fullmatch(r"[A-ZА-Я0-9-]+", doc, re.IGNORECASE):
             continue
-        date_raw, doc, bin_number, name, doc_type, status = cells[:6]
-        if not re.match(r"\d{2}\.\d{2}\.\d{4}", date_raw):
+        # Six columns: date, document, BIN, name, type, status.
+        # Five columns: date, document, name, type, status.
+        if len(cells) >= 6 and cells[4] not in KNOWN_STATUSES and (re.fullmatch(r"\d{12}", cells[2]) or cells[2] in {"", "-", "—", "***"} or cells[5] in KNOWN_STATUSES):
+            bin_number, name, doc_type, status = cells[2:6]
+            bin_number = bin_number if re.fullmatch(r"\d{12}", bin_number) else ""
+        else:
+            bin_number = ""
+            name, doc_type, status = cells[2:5]
+        if not name or not doc_type or not status:
             continue
-        if not re.fullmatch(r"\d{12}", bin_number):
-            continue
-        rows.append(
-            Application(
-                created_at_raw=date_raw,
-                doc_number=doc,
-                bin=bin_number,
-                applicant_name=name,
-                doc_type=doc_type,
-                status=status,
-                source_url=source_url,
-            )
-        )
+        rows.append(Application(date_raw, doc, bin_number, name, doc_type, status, source_url))
     return rows
 
 
@@ -580,13 +535,14 @@ def _parse_text_fallback(text: str, source_url: str, doc_types: list[str | None]
     candidates = [d for d in (doc_types or []) if d] + KNOWN_DOC_TYPES
     candidates = sorted(set(candidates), key=len, reverse=True)
 
-    row_re = re.compile(r"(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})\s+([A-Z0-9\-]+)\s+(\d{12})\s+(.+)")
+    row_re = re.compile(r"(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}:\d{2})\s+([A-Z0-9\-]+)\s+(?:(\d{12})\s+)?(.+)")
     for raw_line in text.splitlines():
         line = clean_text(raw_line)
         match = row_re.match(line)
         if not match:
             continue
         created_at, doc_number, bin_number, tail = match.groups()
+        bin_number = bin_number or ""
         status = None
         for s in KNOWN_STATUSES:
             if tail.endswith(s):
