@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+import json
+import pytest
 
 from eqazyna_bitrix.models import Application, CompanyEnrichment, ProcessResult
 import eqazyna_bitrix.main as main_module
@@ -81,7 +83,8 @@ class FakeLeadPipeline:
         return ProcessResult(app, enrichment, action="dry_run_create_lead", lead_id="DRY_RUN")
 
 
-def test_main_processes_each_application_once(monkeypatch, tmp_path):
+@pytest.mark.parametrize("missing_bin_run", [False, True])
+def test_main_processes_each_application_once(monkeypatch, tmp_path, missing_bin_run):
     FakeLeadPipeline.instances.clear()
     monkeypatch.setattr(main_module, "Settings", FakeSettings)
     monkeypatch.setattr(main_module, "EqazynaScraper", FakeScraper)
@@ -126,9 +129,37 @@ def test_main_processes_each_application_once(monkeypatch, tmp_path):
         ),
     )
 
+    if missing_bin_run:
+        # Reproduce a complete 225-row run without live API credentials.
+        class MixedScraper(FakeScraper):
+            def scrape(self, *args, **kwargs):
+                return [Application("07.12.2026 10:00:00", f"{n}-NEA", "",
+                                    "ТОО «Пример»" if n < 225 else "Заявитель без БИН",
+                                    "Заявка на разведку ТПИ", "Принято", "https://example.test")
+                        for n in range(1, 226)]
+        class IndexedClient(FakeClient):
+            def list_all(self, method, payload):
+                if method == 'crm.company.list':
+                    return [{'ID': '1', 'TITLE': 'Пример'}]
+                return [{'ENTITY_ID': '1', 'RQ_INN': '260140012851', 'RQ_COMPANY_FULL_NAME': 'ТОО «Пример»'}]
+        class DuplicatePipeline(FakeLeadPipeline):
+            def precheck_existing_application(self, app, enrichment):
+                if int(app.doc_number.split('-')[0]) <= 200:
+                    return ProcessResult(app, enrichment, action='skipped_existing_application', lead_id='EXISTING')
+                return None
+        monkeypatch.setattr(main_module, 'EqazynaScraper', MixedScraper)
+        monkeypatch.setattr(main_module, 'BitrixClient', IndexedClient)
+        monkeypatch.setattr(main_module, 'LeadPipeline', DuplicatePipeline)
     assert main_module.main() == 0
     assert len(FakeLeadPipeline.instances) == 1
     assert FakeLeadPipeline.instances[0].validated is True
-    assert FakeLeadPipeline.instances[0].calls == 1
+    assert FakeLeadPipeline.instances[0].calls == (24 if missing_bin_run else 1)
+    if missing_bin_run:
+        rows = json.loads((tmp_path / 'log.json').read_text())
+        assert len(rows) == 225
+        assert sum(row['action'] == 'skipped_existing_application' for row in rows) == 200
+        assert sum(row['action'] == 'dry_run_create_lead' for row in rows) == 24
+        assert rows[-1]['action'] == 'skipped_no_corporate_bin'
+        assert not any(row['error'] for row in rows)
     assert FakeLeadPipeline.instances[0].config.bitrix_robot_assignment is True
     assert FakeLeadPipeline.instances[0].config.distribution is None

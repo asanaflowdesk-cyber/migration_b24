@@ -5,11 +5,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 
-TECHNICAL_USER_ID = 4
-
-
 MANAGER_NAMES = {
-    4: "Технический пользователь — распределение в Б24",
     22: "Гаухар Джунисалиева",
     23: "Айнура Жумакан",
     16: "Андрей Крижевский",
@@ -28,6 +24,7 @@ ACTION_LABELS = {
     "dry_run_create_lead": "БУДЕТ СОЗДАН новый лид",
     "skipped_existing_application": "ПРОПУЩЕНО: заявка уже существует",
     "skipped_duplicate_application_in_run": "ПРОПУЩЕНО: повтор заявки в текущем запуске",
+    "skipped_no_corporate_bin": "ПРОПУЩЕНО: БИН юридического лица отсутствует",
     "error": "ОШИБКА",
     "excel_only": "ТОЛЬКО ВЫГРУЗКА",
 }

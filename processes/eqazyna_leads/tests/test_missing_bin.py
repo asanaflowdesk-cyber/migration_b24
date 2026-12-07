@@ -53,3 +53,60 @@ def test_no_personal_identifier_lookup():
     client = egov([record()])
     assert resolve_company_bin(client, 'ИВАНОВ И. И.') == ('', 'applicant_not_explicit_legal_entity')
     assert client.session.calls == 0
+
+
+def test_narrow_query_and_paginate_full_result_page():
+    import json
+    client = egov([])
+    calls = []
+    first = [record(f'260140{i:06d}', f'ТОО «Пример {i}»') for i in range(100)]
+    # Exact result only on page 2; a full first page is not a failure.
+    def get(*args, **kwargs):
+        source = json.loads(kwargs['params']['source'])
+        calls.append(source)
+        return SimpleNamespace(status_code=200, json=lambda: first if source['from'] == 0 else [record()])
+    client.session.get = get
+    assert resolve_company_bin(client, 'ТОО «Пример»') == ('260140012851', 'egov_unique_exact_legal_name')
+    assert [q['from'] for q in calls] == [0, 100]
+    assert calls[0]['query']['bool']['must'] == [{'match': {'nameru': {'query': 'пример', 'operator': 'and'}}}]
+
+
+def test_ambiguous_exact_on_later_page_not_selected():
+    import json
+    client = egov([])
+    first = [record()] + [record(f'260140{i:06d}', f'ТОО «Пример {i}»') for i in range(99)]
+    def get(*args, **kwargs):
+        source = json.loads(kwargs['params']['source'])
+        return SimpleNamespace(status_code=200, json=lambda: first if source['from'] == 0 else [record('260140012852')])
+    client.session.get = get
+    assert resolve_company_bin(client, 'ТОО «Пример»') == ('', 'egov_ambiguous_exact_name')
+
+
+def test_existing_crm_requisite_avoids_name_search():
+    from eqazyna_bitrix.missing_bin import build_crm_bin_index
+    class CRM:
+        def list_all(self, method, payload):
+            if method == 'crm.company.list':
+                return [{'ID': '10', 'TITLE': 'Пример'}]
+            return [{'ENTITY_ID': '10', 'RQ_INN': '260140012851', 'RQ_COMPANY_FULL_NAME': 'ТОО «Пример»'}]
+    client = egov([])
+    row = app()
+    assert resolve_missing_bins([row], client, build_crm_bin_index(CRM())) == {}
+    assert row.bin == '260140012851'
+    assert client.session.calls == 0
+
+
+def test_repeated_page_does_not_accept_unverified_uniqueness():
+    client = egov([record()] + [record(f'260140{i:06d}', f'ТОО «Пример {i}»') for i in range(99)])
+    assert resolve_company_bin(client, 'ТОО «Пример»') == ('', 'egov_search_truncated')
+
+
+def test_multiword_search_omits_generic_legal_form():
+    import json
+    client = egov([])
+    def get(*args, **kwargs):
+        source = json.loads(kwargs['params']['source'])
+        assert source['query']['bool']['must'][0]['match']['nameru'] == {'query': 'пример ресурс', 'operator': 'and'}
+        return SimpleNamespace(status_code=200, json=lambda: [record(name='ТОО «Пример Ресурс»')])
+    client.session.get = get
+    assert resolve_company_bin(client, 'Товарищество с ограниченной ответственностью "Пример Ресурс"')[0] == '260140012851'

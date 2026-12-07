@@ -13,7 +13,7 @@ from .distribution import (
     GoogleSheetDistributionSource,
 )
 from .egov_client import EgovClient
-from .missing_bin import resolve_missing_bins
+from .missing_bin import build_crm_bin_index, resolve_missing_bins
 from .exporter import write_xlsx
 from .lead_pipeline import LeadPipeline, LeadPipelineConfig
 from .models import ACTION_LABELS, ENTITY_ACTION_LABELS, MANAGER_NAMES, Application, CompanyEnrichment, ProcessResult
@@ -279,8 +279,6 @@ def main() -> int:
         timeout=settings.egov_request_timeout,
         polite_delay_seconds=settings.egov_polite_delay_seconds,
     )
-    unresolved_bins = resolve_missing_bins(applications, egov)
-    enrichment_map = _build_enrichment_map(applications, egov)
 
     lead_pipeline: LeadPipeline | None = None
     if args.push_bitrix:
@@ -338,6 +336,34 @@ def main() -> int:
         for warning in getattr(lead_pipeline, "validation_warnings", []):
             print(f"    WARNING: {warning}")
 
+    # A missing BIN must not prevent an existing application from being recognized.
+    prechecked: dict[str, ProcessResult] = {}
+    pending: list[Application] = []
+    for app in applications:
+        if not app.bin and lead_pipeline:
+            try:
+                duplicate = lead_pipeline.precheck_existing_application(app, CompanyEnrichment(bin=""))
+            except Exception as exc:
+                prechecked[app.doc_number] = ProcessResult(
+                    app, CompanyEnrichment(bin=""), action="error",
+                    error=f"CRM duplicate check failed: {type(exc).__name__}; CRM write skipped",
+                )
+                continue
+            if duplicate is not None:
+                prechecked[app.doc_number] = duplicate
+                continue
+        pending.append(app)
+    crm_index = {}
+    if lead_pipeline and any(not app.bin for app in pending):
+        try:
+            crm_index = build_crm_bin_index(client)
+            print(f"    CRM legal-name index: {len(crm_index)}")
+        except Exception as exc:
+            # No writes or guessed matches on a failed CRM lookup; eGov remains available.
+            print(f"    WARNING: CRM BIN index unavailable: {type(exc).__name__}")
+    unresolved_bins = resolve_missing_bins(pending, egov, crm_index)
+    enrichment_map = _build_enrichment_map(pending, egov)
+
     print("[3/4] Processing Bitrix24 leads")
     results: list[ProcessResult] = []
     for idx, app in enumerate(applications, start=1):
@@ -346,9 +372,14 @@ def main() -> int:
         if enrichment is None:
             enrichment = CompanyEnrichment(bin=app.bin, error="enrichment_missing")
 
-        if not app.bin:
+        if app.doc_number in prechecked:
+            result = prechecked[app.doc_number]
+        elif not app.bin:
             reason = unresolved_bins.get(app.doc_number, "missing_bin")
-            result = ProcessResult(app, enrichment, action="error", error=f"BIN unresolved: {reason}; CRM write skipped")
+            if reason == "applicant_not_explicit_legal_entity":
+                result = ProcessResult(app, enrichment, action="skipped_no_corporate_bin", warning=f"BIN unresolved: {reason}; CRM write skipped")
+            else:
+                result = ProcessResult(app, enrichment, action="error", error=f"BIN unresolved: {reason}; CRM write skipped")
         elif lead_pipeline:
             result = lead_pipeline.process(app, enrichment)
         else:
@@ -365,8 +396,8 @@ def main() -> int:
                 )
             elif result.action == "skipped_duplicate_application_in_run":
                 print(f"    ПРОВЕРКА ДУБЛЯ: номер {app.doc_number} уже встречался в этом запуске")
-            else:
-                print(f"    ПРОВЕРКА ДУБЛЯ: номер {app.doc_number} не найден; будет создан новый лид")
+            elif result.action in {"created_lead", "dry_run_create_lead"}:
+                print(f"    ПРОВЕРКА ДУБЛЯ: номер {app.doc_number} не найден; новый лид")
             print(
                 f"    ЛИД: id={result.lead_id or '-'}; status={result.status_id or '-'}; "
                 f"правило_стадии={result.status_reason or '-'}; "
@@ -411,7 +442,7 @@ def main() -> int:
         journal_lines.extend([
             f"{index}. Заявка {data['doc_number']} | БИН {data['bin']}",
             f"   Итог: {data['action_label']}",
-            f"   Проверка: {'найден существующий лид ' + str(data['lead_id']) if data['application_exists'] == 'Да' else 'точный номер заявки в CRM не найден'}",
+            f"   Проверка: {'найден существующий лид ' + str(data['lead_id']) if data['application_exists'] == 'Да' else 'нет подтверждённого дубля (проверка могла не выполняться)'}",
             f"   Лид: {data['lead_id'] or '-'} | стадия {data['status_id'] or '-'} | правило {data['status_reason'] or '-'} | источник стадии {data['status_reference_lead_id'] or '-'} | причина {data['failure_reason'] or '-'}",
             f"   Ответственный: {data['assigned_by_id'] or '-'} {data['assigned_by_name'] or ''} | правило {data['assignment_reason'] or '-'}",
             f"   Компания: {data['company_id'] or '-'} | {data['company_action_label'] or '-'}",

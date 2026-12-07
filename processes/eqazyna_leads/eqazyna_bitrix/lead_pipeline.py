@@ -506,6 +506,35 @@ class LeadPipeline:
 
     # ---------- public processing ----------
 
+    def precheck_existing_application(self, app: Application, enrichment: CompanyEnrichment) -> ProcessResult | None:
+        """Read-only duplicate check; works even without a BIN."""
+        doc_number = str(app.doc_number or "").strip()
+        duplicate = self.client.find_lead_by_application(
+            doc_number,
+            app.bin,
+            originator_id=self.config.originator_id,
+            extra_select=[
+                self.config.lead_generation_field,
+                self.config.failure_reason_field,
+            ],
+        )
+        if duplicate:
+            return ProcessResult(
+                app,
+                enrichment,
+                action="skipped_existing_application",
+                lead_id=str(duplicate.get("ID") or "") or None,
+                company_id=str(duplicate.get("COMPANY_ID") or "") or None,
+                contact_id=str(duplicate.get("CONTACT_ID") or "") or None,
+                assigned_by_id=self._record_assigned_by_id(duplicate),
+                assignment_reason="existing_application",
+                status_id=str(duplicate.get("STATUS_ID") or "") or None,
+                status_reason="existing_application",
+                failure_reason=self._record_failure_reason(duplicate),
+                warning=f"Заявка {doc_number} уже существует в CRM и не загружена повторно.",
+            )
+        return None
+
     def process(self, app: Application, enrichment: CompanyEnrichment) -> ProcessResult:
         """Create one lead per application and shared company master data.
 
@@ -539,30 +568,9 @@ class LeadPipeline:
         self._seen_application_numbers.add(doc_number)
 
         try:
-            duplicate = self.client.find_lead_by_application(
-                doc_number,
-                app.bin,
-                originator_id=self.config.originator_id,
-                extra_select=[
-                    self.config.lead_generation_field,
-                    self.config.failure_reason_field,
-                ],
-            )
-            if duplicate:
-                return ProcessResult(
-                    app,
-                    enrichment,
-                    action="skipped_existing_application",
-                    lead_id=str(duplicate.get("ID") or "") or None,
-                    company_id=str(duplicate.get("COMPANY_ID") or "") or None,
-                    contact_id=str(duplicate.get("CONTACT_ID") or "") or None,
-                    assigned_by_id=self._record_assigned_by_id(duplicate),
-                    assignment_reason="existing_application",
-                    status_id=str(duplicate.get("STATUS_ID") or "") or None,
-                    status_reason="existing_application",
-                    failure_reason=self._record_failure_reason(duplicate),
-                    warning=f"Заявка {doc_number} уже существует в CRM и не загружена повторно.",
-                )
+            existing_result = self.precheck_existing_application(app, enrichment)
+            if existing_result is not None:
+                return existing_result
 
             existing_company = self._find_existing_company(app)
             existing_contact = self._find_existing_director_contact(
