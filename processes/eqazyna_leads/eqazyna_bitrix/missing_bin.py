@@ -6,6 +6,7 @@ import re
 import time
 import unicodedata
 from collections import defaultdict
+from datetime import date, datetime
 from typing import Iterable
 from urllib.parse import parse_qs, urlsplit
 
@@ -28,6 +29,11 @@ _APPLICANT_REGISTRY_PATH = '/ru/guest/reestr/applicant/list'
 _APPLICANT_REGISTRY = f'https://minerals.e-qazyna.kz{_APPLICANT_REGISTRY_PATH}'
 _REGISTRY_MAX_PAGES = 5
 _SOURCE_FAILURE_LIMIT = 2
+_EGOV_NEWEST_EXACT_MATCH = 'egov_newest_exact_legal_name'
+_DISPUTED_BIN_WARNING = (
+    'Спорный БИН. Требуется дополнительная проверка. '
+    'Из совпадений по названию выбрана самая поздняя регистрация в eGov.'
+)
 
 
 def _normal(value: str) -> str:
@@ -58,6 +64,18 @@ def _canonical(value: str) -> str:
 def _corporate_bin(value: object) -> str:
     value = str(value or '').strip()
     return value if _BIN.fullmatch(value) else ''
+
+
+def _registration_date(value: str | None) -> date | None:
+    if not value:
+        return None
+    day = re.split(r'[T\s]', value.strip(), maxsplit=1)[0]
+    for date_format in ('%Y-%m-%d', '%d.%m.%Y', '%d/%m/%Y'):
+        try:
+            return datetime.strptime(day, date_format).date()
+        except ValueError:
+            continue
+    return None
 
 
 def build_crm_bin_index(client) -> dict[str, set[str]]:
@@ -179,7 +197,8 @@ def resolve_company_bin(egov: EgovClient, name: str) -> tuple[str, str]:
     # Remove generic legal-form words from search; require ALL remaining tokens.
     # Full legal name is still checked locally, including the legal form.
     query = {'bool': {'must': [{'match': {'nameru': {'query': core, 'operator': 'and'}}}]}}
-    exact: set[str] = set()
+    wanted_name = f'{form}|{core}'
+    exact: dict[str, date | None] = {}
     seen_pages: set[str] = set()
     timeout = (min(5, egov.timeout), min(12, egov.timeout))
     for page in range(_MAX_PAGES):
@@ -221,13 +240,15 @@ def resolve_company_bin(egov: EgovClient, name: str) -> tuple[str, str]:
         seen_pages.add(fingerprint)
         for record in records:
             candidate = _parse_company_record('', record)
-            if _canonical(candidate.name or '') == _canonical(name):
-                bin_number = _corporate_bin(_extract_record_bin(record))
-                if not bin_number:
-                    return '', 'egov_invalid_or_noncorporate_bin'
-                exact.add(bin_number)
-                if len(exact) > 1:
-                    return '', 'egov_ambiguous_exact_name'
+            if _canonical(candidate.name or '') != wanted_name:
+                continue
+            bin_number = _corporate_bin(_extract_record_bin(record))
+            if not bin_number:
+                return '', 'egov_invalid_or_noncorporate_bin'
+            registered_on = _registration_date(candidate.registration_date)
+            previous = exact.setdefault(bin_number, registered_on)
+            if registered_on and (previous is None or registered_on > previous):
+                exact[bin_number] = registered_on
         if isinstance(total, int):
             if page * _PAGE_SIZE + raw_count >= total:
                 break
@@ -241,7 +262,25 @@ def resolve_company_bin(egov: EgovClient, name: str) -> tuple[str, str]:
         return '', 'egov_search_truncated'
     if not exact:
         return '', 'egov_exact_name_not_found'
-    return next(iter(exact)), 'egov_unique_exact_legal_name'
+    if len(exact) == 1:
+        return next(iter(exact)), 'egov_unique_exact_legal_name'
+
+    known_dates = {
+        bin_number: registered_on
+        for bin_number, registered_on in exact.items()
+        if registered_on is not None
+    }
+    if len(known_dates) != len(exact):
+        return '', 'egov_ambiguous_exact_name'
+    latest_date = max(known_dates.values())
+    latest_bins = [
+        bin_number
+        for bin_number, registered_on in known_dates.items()
+        if registered_on == latest_date
+    ]
+    if len(latest_bins) != 1:
+        return '', 'egov_ambiguous_exact_name'
+    return latest_bins[0], _EGOV_NEWEST_EXACT_MATCH
 
 
 def resolve_missing_bins(
@@ -304,6 +343,8 @@ def resolve_missing_bins(
         bin_number, reason = cache[key]
         if bin_number:
             app.bin = bin_number
+            if reason == _EGOV_NEWEST_EXACT_MATCH:
+                app.bin_warning = _DISPUTED_BIN_WARNING
             print(f'    BIN resolved: {app.doc_number}; {reason}')
         else:
             unresolved[app.doc_number] = reason

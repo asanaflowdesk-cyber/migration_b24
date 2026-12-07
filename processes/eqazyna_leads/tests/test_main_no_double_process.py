@@ -4,6 +4,7 @@ import pytest
 
 from eqazyna_bitrix.models import Application, CompanyEnrichment, ProcessResult
 import eqazyna_bitrix.main as main_module
+import eqazyna_bitrix.missing_bin as missing_bin_module
 
 
 class FakeSettings:
@@ -133,8 +134,9 @@ def test_main_processes_each_application_once(monkeypatch, tmp_path, missing_bin
         # Reproduce a complete 225-row run without live API credentials.
         class MixedScraper(FakeScraper):
             def scrape(self, *args, **kwargs):
+                special_names = {224: "ТОО «Спорный пример»", 225: "Заявитель без БИН"}
                 return [Application("07.12.2026 10:00:00", f"{n}-NEA", "",
-                                    "ТОО «Пример»" if n < 225 else "Заявитель без БИН",
+                                    special_names.get(n, "ТОО «Пример»"),
                                     "Заявка на разведку ТПИ", "Принято", "https://example.test")
                         for n in range(1, 226)]
         class IndexedClient(FakeClient):
@@ -147,9 +149,28 @@ def test_main_processes_each_application_once(monkeypatch, tmp_path, missing_bin
                 if int(app.doc_number.split('-')[0]) <= 200:
                     return ProcessResult(app, enrichment, action='skipped_existing_application', lead_id='EXISTING')
                 return None
+        class DatedEgov(FakeEgov):
+            api_key = "test-key"
+            timeout = 1
+            polite_delay_seconds = 0
+
+            def __init__(self, *args, **kwargs):
+                records = [
+                    {"bin": "241140012851", "nameru": "ТОО «Спорный пример»", "datereg": "27.11.2024"},
+                    {"bin": "261140012850", "nameru": "ТОО «Спорный пример»", "datereg": "27.11.2026"},
+                ]
+                self.session = SimpleNamespace(
+                    get=lambda *args, **kwargs: SimpleNamespace(status_code=200, json=lambda: records),
+                )
+
+        monkeypatch.setattr(
+            missing_bin_module, "resolve_registry_company_bin",
+            lambda *args: ("", "eqazyna_registry_exact_name_not_found"),
+        )
         monkeypatch.setattr(main_module, 'EqazynaScraper', MixedScraper)
         monkeypatch.setattr(main_module, 'BitrixClient', IndexedClient)
         monkeypatch.setattr(main_module, 'LeadPipeline', DuplicatePipeline)
+        monkeypatch.setattr(main_module, 'EgovClient', DatedEgov)
     assert main_module.main() == 0
     assert len(FakeLeadPipeline.instances) == 1
     assert FakeLeadPipeline.instances[0].validated is True
@@ -159,6 +180,10 @@ def test_main_processes_each_application_once(monkeypatch, tmp_path, missing_bin
         assert len(rows) == 225
         assert sum(row['action'] == 'skipped_existing_application' for row in rows) == 200
         assert sum(row['action'] == 'dry_run_create_lead' for row in rows) == 24
+        disputed = rows[-2]
+        assert disputed['bin'] == '261140012850'
+        assert 'Спорный БИН. Требуется дополнительная проверка.' in disputed['warning']
+        assert disputed['warning'] in (tmp_path / 'log_journal.txt').read_text(encoding='utf-8')
         assert rows[-1]['action'] == 'skipped_no_corporate_bin'
         assert not any(row['error'] for row in rows)
     assert FakeLeadPipeline.instances[0].config.bitrix_robot_assignment is True

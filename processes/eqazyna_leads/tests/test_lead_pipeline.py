@@ -264,6 +264,20 @@ def pipeline(client: FakeClient, **config_kwargs) -> LeadPipeline:
     return result
 
 
+def test_disputed_bin_note_is_in_the_lead_write_and_timeline():
+    client = FakeClient()
+    app = application()
+    app.bin_warning = "Спорный БИН. Требуется дополнительная проверка."
+
+    result = pipeline(client).process(app, enrichment())
+
+    assert result.action == "created_lead", result.error
+    assert app.bin_warning in client.created_lead_fields["COMMENTS"]
+    (entity, lead_id, comment), = client.timeline
+    assert (entity, lead_id) == ("lead", result.lead_id)
+    assert app.bin_warning in comment
+
+
 def test_create_complete_crm_bundle_and_use_compact_title():
     client = FakeClient()
     result = pipeline(client, assigned_by_id="36").process(application(), enrichment())

@@ -65,6 +65,7 @@ class Application:
     doc_type: str
     status: str
     source_url: str
+    bin_warning: str | None = None
 
     @property
     def application_key(self) -> str:

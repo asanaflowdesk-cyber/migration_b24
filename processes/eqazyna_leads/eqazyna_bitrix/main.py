@@ -385,6 +385,8 @@ def main() -> int:
         else:
             result = ProcessResult(app, enrichment, action="excel_only")
 
+        if app.bin_warning:
+            result.warning = " | ".join(filter(None, (app.bin_warning, result.warning)))
         if result.error:
             print(f"    ИТОГ: ОШИБКА — {result.error}")
         else:
@@ -417,8 +419,8 @@ def main() -> int:
                 f"РЕКВИЗИТ: id={result.requisite_id or '-'}; "
                 f"{ENTITY_ACTION_LABELS.get(result.requisite_action or '', result.requisite_action or '-')}"
             )
-            if result.warning:
-                print(f"    WARNING: {result.warning}")
+        if result.warning:
+            print(f"    WARNING: {result.warning}")
         results.append(result)
 
     print("[4/4] Writing logs")

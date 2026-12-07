@@ -26,8 +26,8 @@ def app(number='1-NEA', name='ТОО «Пример»', bin_number=''):
     return Application('07.12.2026 10:00:00', number, bin_number, name, 'Заявка на разведку ТПИ', 'Принято', 'https://example.test')
 
 
-def record(bin_number='260140012851', name='Товарищество с ограниченной ответственностью "Пример"'):
-    return {'bin': bin_number, 'nameru': name}
+def record(bin_number='260140012851', name='Товарищество с ограниченной ответственностью "Пример"', *, registered_on=None):
+    return {'bin': bin_number, 'nameru': name, 'datereg': registered_on}
 
 
 def test_exact_corporate_match_and_cache():
@@ -35,11 +35,15 @@ def test_exact_corporate_match_and_cache():
     rows = [app(), app('2-NEA'), app('3-NEA', bin_number='260140012853')]
     assert resolve_missing_bins(rows, client) == {}
     assert [row.bin for row in rows] == ['260140012851', '260140012851', '260140012853']
+    assert all(row.bin_warning is None for row in rows)
     assert client.session.calls == 1
 
 
 @pytest.mark.parametrize('records,reason', [
     ([record(), record('260140012852')], 'egov_ambiguous_exact_name'),
+    ([record(registered_on='2026-11-27'), record('260140012852')], 'egov_ambiguous_exact_name'),
+    ([record(registered_on='2026-11-27'), record('260140012852', registered_on='27.11.2026')],
+     'egov_ambiguous_exact_name'),
     ([record(name='ТОО «Пример плюс»')], 'egov_exact_name_not_found'),
     ([record('260101012851')], 'egov_invalid_or_noncorporate_bin'),
     ({'hits': {'total': {'value': 100, 'relation': 'gte'}, 'hits': [{'_source': record()}]}}, 'egov_search_truncated'),
@@ -82,6 +86,34 @@ def test_ambiguous_exact_on_later_page_not_selected():
         return SimpleNamespace(status_code=200, json=lambda: first if source['from'] == 0 else [record('260140012852')])
     client.session.get = get
     assert resolve_company_bin(client, 'ТОО «Пример»') == ('', 'egov_ambiguous_exact_name')
+
+
+def test_newest_registration_is_selected_across_pages_and_marked_on_each_application():
+    import json
+
+    client = egov([])
+    first = [
+        record(registered_on='25.11.2026 00:00:00'),
+        record('260140012852', registered_on='2026-10-02T00:00:00'),
+    ] + [record(f'260140{i:06d}', f'ТОО «Пример {i}»') for i in range(98)]
+    second = [
+        record('260140012850', registered_on='2026-11-27T00:00:00+05:00'),
+        record('260140012853', 'ТОО «Пример плюс»', registered_on='02.12.2026'),
+    ]
+    calls = []
+
+    def get(*args, **kwargs):
+        offset = json.loads(kwargs['params']['source'])['from']
+        calls.append(offset)
+        return SimpleNamespace(status_code=200, json=lambda: first if offset == 0 else second)
+
+    client.session.get = get
+    rows = [app(), app('2-NEA')]
+
+    assert resolve_missing_bins(rows, client) == {}
+    assert calls == [0, 100]
+    assert [row.bin for row in rows] == ['260140012850'] * 2
+    assert all(row.bin_warning and 'Требуется дополнительная проверка' in row.bin_warning for row in rows)
 
 
 def test_existing_crm_requisite_avoids_name_search():

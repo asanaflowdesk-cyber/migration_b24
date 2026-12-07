@@ -64,6 +64,7 @@ def build_application_block(app: Application) -> str:
             f"Тип документа: {app.doc_type}",
             f"Статус заявки: {app.status}",
             f"БИН: {app.bin}",
+            *([app.bin_warning] if app.bin_warning else []),
             f"Ключ заявки: {app.application_key}",
             f"Источник: {app.source_url}",
         ]
@@ -81,6 +82,7 @@ def build_timeline_comment(app: Application, enrichment: CompanyEnrichment) -> s
             f"Тип документа: {app.doc_type}",
             f"Статус заявки: {app.status}",
             f"БИН: {app.bin}",
+            *([app.bin_warning] if app.bin_warning else []),
             f"Компания: {name}",
             f"Ключ заявки: {app.application_key}",
             f"Источник: {app.source_url}",
