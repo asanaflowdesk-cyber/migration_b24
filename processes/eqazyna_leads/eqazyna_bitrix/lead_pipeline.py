@@ -776,8 +776,10 @@ class LeadPipeline:
             return self._run_contacts_by_key[cache_key]
         company_id = str((company or {}).get("ID") or "")
         person = self._split_director_name(enrichment.director)
-        if not company_id.isdigit() or person is None:
+        if not company_id.isdigit():
             return None
+        if person is None:
+            return self.client.find_company_director_contact(company_id) if self.config.bitrix_robot_assignment else None
         last_name, name, second_name = person
         return self.client.find_director_contact(
             company_id,
@@ -813,13 +815,15 @@ class LeadPipeline:
         without requiring that owner to be present in user_list.
         """
         if self.config.bitrix_robot_assignment:
-            if (self._record_assigned_by_id(existing_contact or {}) or 0) > 0:
+            local_owner = self._record_assigned_by_id(existing_contact or {}) or 0
+            if local_owner > 0 and local_owner != TECHNICAL_ASSIGNMENT_USER_ID:
                 return existing_contact
             person = self._split_director_name(enrichment.director)
             finder = getattr(self.client, "find_director_contact_global", None)
             if person is not None and callable(finder):
                 global_contact = finder(*person)
-                if (self._record_assigned_by_id(global_contact or {}) or 0) > 0:
+                global_owner = self._record_assigned_by_id(global_contact or {}) or 0
+                if global_owner > 0 and (global_owner != TECHNICAL_ASSIGNMENT_USER_ID or not existing_contact):
                     return global_contact
             return existing_contact
         if self._distribution is not None:
@@ -906,7 +910,7 @@ class LeadPipeline:
         """
         if self.config.bitrix_robot_assignment:
             owner = self._record_assigned_by_id(contact or {})
-            if owner is not None and owner > 0:
+            if owner is not None and owner > 0 and owner != TECHNICAL_ASSIGNMENT_USER_ID:
                 return owner, "director_contact_owner"
             return TECHNICAL_ASSIGNMENT_USER_ID, "technical_user_bitrix_robots"
         if self._distribution is not None:
@@ -1522,6 +1526,21 @@ class LeadPipeline:
     ) -> EntityOutcome:
         person = self._split_director_name(enrichment.director)
         if person is None:
+            if self.config.bitrix_robot_assignment and existing_contact:
+                contact_id = str(existing_contact.get("ID") or "")
+                if not contact_id.isdigit():
+                    raise BitrixError("Контакт руководителя компании не содержит корректного ID")
+                changed = {}
+                if preferred_assigned_by_id:
+                    changed = self._only_changed_fields(
+                        existing_contact, {"ASSIGNED_BY_ID": preferred_assigned_by_id},
+                    )
+                if not changed:
+                    return EntityOutcome(contact_id, "contact_unchanged", existing_contact)
+                if self.config.dry_run:
+                    return EntityOutcome(contact_id, "dry_run_update_contact", existing_contact)
+                self.client.update_contact(contact_id, changed)
+                return EntityOutcome(contact_id, "updated_contact", {**existing_contact, **changed})
             return EntityOutcome(
                 None,
                 "contact_skipped_no_valid_fio",

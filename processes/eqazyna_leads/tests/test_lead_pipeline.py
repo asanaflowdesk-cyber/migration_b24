@@ -233,6 +233,9 @@ class FakeClient:
     def find_director_contact(self, company_id, last_name, name, second_name=""):
         return self.contact
 
+    def find_company_director_contact(self, company_id):
+        return self.contact
+
     def find_director_contact_global(self, last_name, name, second_name=""):
         return self.global_contact if self.global_contact is not None else self.contact
 
@@ -1547,6 +1550,41 @@ def test_robot_assignment_without_director_existing_company():
     assert client.created_contact_fields is None
 
 
+def test_robot_assignment_keeps_company_director_when_egov_times_out():
+    client = FakeClient(
+        company={"ID": "601", "ASSIGNED_BY_ID": "72"},
+        contact={"ID": "801", "ASSIGNED_BY_ID": "69", "COMPANY_ID": "601"},
+    )
+    data = replace(enrichment(), director=None, error="egov_timeout")
+
+    result = pipeline(client, bitrix_robot_assignment=True).process(application(), data)
+
+    assert result.action == "created_lead", result.error
+    assert result.assigned_by_id == 69
+    assert result.contact_id == "801"
+    assert client.created_lead_fields["CONTACT_ID"] == 801
+    assert client.updated_company_fields["ASSIGNED_BY_ID"] == 69
+    assert client.created_contact_fields is None
+    assert client.updated_contact_fields is None
+
+
+def test_robot_assignment_checks_for_bound_director_when_local_contact_is_technical():
+    client = FakeClient(
+        company={"ID": "601", "ASSIGNED_BY_ID": "4"},
+        contact={"ID": "801", "ASSIGNED_BY_ID": "4", "COMPANY_ID": "601"},
+        global_contact={"ID": "802", "ASSIGNED_BY_ID": "69", "COMPANY_ID": "602"},
+    )
+
+    result = pipeline(client, bitrix_robot_assignment=True).process(application(), enrichment())
+
+    assert result.action == "created_lead", result.error
+    assert result.assigned_by_id == 69
+    assert result.contact_id == "802"
+    assert client.created_lead_fields["CONTACT_ID"] == 802
+    assert client.contact_company_links == [("802", "601")]
+    assert client.created_contact_fields is None
+
+
 def test_robot_assignment_new_director_without_existing_binding():
     client = FakeClient()
     result = pipeline(client, bitrix_robot_assignment=True).process(application(), enrichment())
@@ -1554,6 +1592,20 @@ def test_robot_assignment_new_director_without_existing_binding():
     assert client.created_lead_fields["ASSIGNED_BY_ID"] == 4
     assert client.created_company_fields["ASSIGNED_BY_ID"] == 4
     assert client.created_contact_fields["ASSIGNED_BY_ID"] == 4
+
+
+def test_robot_assignment_with_only_technical_contact_logs_robot_routing():
+    client = FakeClient(
+        company={"ID": "601", "ASSIGNED_BY_ID": "4"},
+        contact={"ID": "801", "ASSIGNED_BY_ID": "4", "COMPANY_ID": "601"},
+    )
+
+    result = pipeline(client, bitrix_robot_assignment=True).process(application(), enrichment())
+
+    assert result.action == "created_lead", result.error
+    assert result.assignment_reason == "technical_user_bitrix_robots"
+    assert result.assigned_by_id == 4
+    assert result.contact_id == "801"
 
 
 def test_robot_assignment_global_contact_owner_not_in_legacy_pool():
